@@ -1,0 +1,181 @@
+name: APK Derle
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app/src/main/java/com/ornek/asistan
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Asistan"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.ornek.asistan'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.ornek.asistan'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions { encoding 'UTF-8' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Asistan"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/ornek/asistan/MainActivity.java <<'EOF'
+          package com.ornek.asistan;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.widget.*;
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.Scanner;
+
+          public class MainActivity extends Activity {
+              static final String MODEL = "gemini-3.8-flash";
+              static final String KISILIK = "Sen Asistan adında yardımsever bir yapay zekâsın. Türkçe ve kısa cevap ver.";
+              final JSONArray gecmis = new JSONArray();
+              TextView sohbet;
+              ScrollView kaydir;
+              EditText anahtar, soru;
+              Button gonder;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences ayar = getSharedPreferences("ayar", MODE_PRIVATE);
+                  LinearLayout ana = new LinearLayout(this);
+                  ana.setOrientation(LinearLayout.VERTICAL);
+                  ana.setPadding(32, 32, 32, 32);
+
+                  anahtar = new EditText(this);
+                  anahtar.setHint("Gemini API anahtarını yapıştır");
+                  anahtar.setSingleLine();
+                  anahtar.setInputType(129);
+                  anahtar.setText(ayar.getString("key", ""));
+                  ana.addView(anahtar);
+
+                  sohbet = new TextView(this);
+                  sohbet.setTextSize(17);
+                  sohbet.setTextIsSelectable(true);
+                  kaydir = new ScrollView(this);
+                  kaydir.addView(sohbet);
+                  ana.addView(kaydir, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  soru = new EditText(this);
+                  soru.setHint("Bir şey sor...");
+                  ana.addView(soru);
+                  gonder = new Button(this);
+                  gonder.setText("Gönder");
+                  ana.addView(gonder);
+                  setContentView(ana);
+
+                  gonder.setOnClickListener(v -> {
+                      String s = soru.getText().toString().trim();
+                      String k = anahtar.getText().toString().trim();
+                      if (s.isEmpty() || k.isEmpty()) return;
+                      ayar.edit().putString("key", k).apply();
+                      soru.setText("");
+                      gonder.setEnabled(false);
+                      yaz("Sen: " + s);
+                      new Thread(() -> sor(k, s)).start();
+                  });
+              }
+
+              void yaz(String m) {
+                  sohbet.append(m + "\n\n");
+                  kaydir.post(() -> kaydir.fullScroll(ScrollView.FOCUS_DOWN));
+              }
+
+              static JSONObject mesaj(String rol, String metin) throws JSONException {
+                  return new JSONObject().put("role", rol)
+                      .put("parts", new JSONArray().put(new JSONObject().put("text", metin)));
+              }
+
+              void sor(String key, String s) {
+                  String cevap;
+                  try {
+                      gecmis.put(mesaj("user", s));
+                      JSONObject istek = new JSONObject().put("contents", gecmis)
+                          .put("system_instruction", new JSONObject().put("parts",
+                              new JSONArray().put(new JSONObject().put("text", KISILIK))));
+                      HttpURLConnection c = (HttpURLConnection) new URL(
+                          "https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent").openConnection();
+                      c.setConnectTimeout(15000);
+                      c.setReadTimeout(90000);
+                      c.setRequestMethod("POST");
+                      c.setRequestProperty("Content-Type", "application/json");
+                      c.setRequestProperty("x-goog-api-key", key);
+                      c.setDoOutput(true);
+                      try (OutputStream o = c.getOutputStream()) {
+                          o.write(istek.toString().getBytes("UTF-8"));
+                      }
+                      int kod = c.getResponseCode();
+                      Scanner sc = new Scanner(kod < 400 ? c.getInputStream() : c.getErrorStream(), "UTF-8").useDelimiter("\\A");
+                      String govde = sc.hasNext() ? sc.next() : "";
+                      if (kod >= 400) throw new IOException(kod + " " + govde);
+                      JSONArray p = new JSONObject(govde).getJSONArray("candidates")
+                          .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                      StringBuilder t = new StringBuilder();
+                      for (int i = 0; i < p.length(); i++) t.append(p.getJSONObject(i).optString("text"));
+                      cevap = t.toString();
+                      gecmis.put(mesaj("model", cevap));
+                  } catch (Exception e) {
+                      gecmis.remove(gecmis.length() - 1);
+                      cevap = "Hata: " + e.getMessage();
+                  }
+                  String son = cevap;
+                  runOnUiThread(() -> {
+                      yaz("Asistan: " + son);
+                      gonder.setEnabled(true);
+                  });
+              }
+          }
+          EOF
+
+      - name: APK derle
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Asistan-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
